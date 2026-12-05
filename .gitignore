@@ -1,5 +1,5 @@
 .idea
-
 .env
-
-go.sum
+bin/
+*.out
+coverage.*
