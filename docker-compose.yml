@@ -5,8 +5,6 @@ networks:
 volumes:
   pg-doctors-data:
   pg-appointments-data:
-  go-mod-cache:
-  go-build-cache:
 
 services:
 
@@ -16,15 +14,15 @@ services:
     restart: unless-stopped
     networks: [medical-net]
     ports:
-      - "5433:5432"
+      - "${DOCTORS_DB_PORT:-5433}:5432"
     volumes:
       - pg-doctors-data:/var/lib/postgresql/data
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: doctors_db
+      POSTGRES_USER: ${DOCTORS_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DOCTORS_DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DOCTORS_DB_NAME:-doctors_db}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d doctors_db"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -35,21 +33,21 @@ services:
     restart: unless-stopped
     networks: [medical-net]
     ports:
-      - "5434:5432"
+      - "${APPOINTMENTS_DB_PORT:-5434}:5432"
     volumes:
       - pg-appointments-data:/var/lib/postgresql/data
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: appointments_db
+      POSTGRES_USER: ${APPOINTMENTS_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${APPOINTMENTS_DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${APPOINTMENTS_DB_NAME:-appointments_db}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d appointments_db"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   nats:
-    image: nats:latest
+    image: nats:2.10-alpine
     container_name: nats
     restart: unless-stopped
     networks: [medical-net]
@@ -71,57 +69,44 @@ services:
       retries: 10
 
   doctor-s:
-    image: golang:1.24-alpine
+    build: ./doctor-s
     container_name: doctor-s
     restart: unless-stopped
     networks: [medical-net]
     ports:
       - "8081:8081"
-    working_dir: /app
-    volumes:
-      - ./doctor-s:/app
-      - go-mod-cache:/go/pkg/mod
-      - go-build-cache:/root/.cache/go-build
     environment:
-      DATABASE_URL: postgres://postgres:postgres@pg-doctors:5432/doctors_db?sslmode=disable
+      DATABASE_URL: postgres://${DOCTORS_DB_USER:-postgres}:${DOCTORS_DB_PASSWORD:-postgres}@pg-doctors:5432/${DOCTORS_DB_NAME:-doctors_db}?sslmode=disable
       NATS_URL: nats://nats:4222
       GRPC_ADDR: ":8081"
       REDIS_ADDR: "redis:6379"
-      CACHE_TTL_SECONDS: "60"
-      RATE_LIMIT_RPM: "100"
-      CGO_ENABLED: "0"
-    command: ["go", "run", "./cmd/doctor-s"]
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-100}
     depends_on:
       pg-doctors:
         condition: service_healthy
       nats:
         condition: service_started
       redis:
-        condition: service_started
+        condition: service_healthy
 
   appointment-s:
-    image: golang:1.24-alpine
+    build:
+      context: .
+      dockerfile: appointment-s/Dockerfile
     container_name: appointment-s
     restart: unless-stopped
     networks: [medical-net]
     ports:
       - "8082:8082"
-    working_dir: /workspace/appointment-s
-    volumes:
-      - ./doctor-s:/workspace/doctor-s
-      - ./appointment-s:/workspace/appointment-s
-      - go-mod-cache:/go/pkg/mod
-      - go-build-cache:/root/.cache/go-build
     environment:
-      DATABASE_URL: postgres://postgres:postgres@pg-appointments:5432/appointments_db?sslmode=disable
+      DATABASE_URL: postgres://${APPOINTMENTS_DB_USER:-postgres}:${APPOINTMENTS_DB_PASSWORD:-postgres}@pg-appointments:5432/${APPOINTMENTS_DB_NAME:-appointments_db}?sslmode=disable
       NATS_URL: nats://nats:4222
       GRPC_ADDR: ":8082"
       DOCTOR_SERVICE_ADDR: "doctor-s:8081"
       REDIS_ADDR: "redis:6379"
-      CACHE_TTL_SECONDS: "60"
-      RATE_LIMIT_RPM: "100"
-      CGO_ENABLED: "0"
-    command: ["go", "run", "./cmd/appointment-s"]
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-100}
     depends_on:
       pg-appointments:
         condition: service_healthy
@@ -130,46 +115,32 @@ services:
       doctor-s:
         condition: service_started
       redis:
-        condition: service_started
+        condition: service_healthy
 
   notification-service:
-    image: golang:1.24-alpine
+    build: ./notification-service
     container_name: notification-service
     restart: unless-stopped
     networks: [medical-net]
-    working_dir: /app
-    volumes:
-      - ./notification-service:/app
-      - go-mod-cache:/go/pkg/mod
-      - go-build-cache:/root/.cache/go-build
     environment:
       NATS_URL: nats://nats:4222
       REDIS_ADDR: "redis:6379"
       GATEWAY_URL: "http://mock-gateway:8080/notify"
-      WORKER_POOL_SIZE: "3"
-      CGO_ENABLED: "0"
-    command: ["go", "run", "./cmd/notification-service"]
+      WORKER_POOL_SIZE: ${WORKER_POOL_SIZE:-3}
     depends_on:
       nats:
         condition: service_started
       redis:
-        condition: service_started
+        condition: service_healthy
       mock-gateway:
         condition: service_started
 
   mock-gateway:
-    image: golang:1.24-alpine
+    build: ./mock-gateway
     container_name: mock-gateway
     restart: unless-stopped
     networks: [medical-net]
     ports:
       - "8090:8080"
-    working_dir: /app
-    volumes:
-      - ./mock-gateway:/app
-      - go-mod-cache:/go/pkg/mod
-      - go-build-cache:/root/.cache/go-build
     environment:
       GATEWAY_PORT: "8080"
-      CGO_ENABLED: "0"
-    command: ["go", "run", "."]
