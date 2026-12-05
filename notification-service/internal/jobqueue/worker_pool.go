@@ -45,6 +45,7 @@ type WorkerPool struct {
 	redis      *redis.Client
 	httpClient *http.Client
 	gatewayURL string
+	backoffs   []time.Duration
 	stdout     *json.Encoder
 	stderr     *json.Encoder
 	logMu      sync.Mutex
@@ -59,6 +60,7 @@ func New(redisClient *redis.Client, gatewayURL string) *WorkerPool {
 		redis:      redisClient,
 		httpClient: &http.Client{Timeout: httpTimeout},
 		gatewayURL: gatewayURL,
+		backoffs:   append([]time.Duration(nil), retryBackoffs...),
 		stdout:     json.NewEncoder(os.Stdout),
 		stderr:     json.NewEncoder(os.Stderr),
 	}
@@ -128,7 +130,9 @@ func (p *WorkerPool) process(ctx context.Context, workerID int, job Job) {
 	p.logStdout("processing", job, workerID, "", nil)
 
 	var lastErr error
-	for attempt := 0; attempt <= len(retryBackoffs); attempt++ {
+	attempts := 0
+	for attempt := 0; attempt <= len(p.backoffs); attempt++ {
+		attempts++
 		err := p.callGateway(ctx, job)
 		if err == nil {
 			p.markDone(ctx, job)
@@ -140,14 +144,14 @@ func (p *WorkerPool) process(ctx context.Context, workerID int, job Job) {
 		if !isRetryable(err) {
 			break
 		}
-		if attempt == len(retryBackoffs) {
+		if attempt == len(p.backoffs) {
 			break
 		}
 
-		backoff := retryBackoffs[attempt]
+		backoff := p.backoffs[attempt]
 		p.logStdout("retry", job, workerID, err.Error(), map[string]any{
 			"attempt":    attempt + 1,
-			"max":        len(retryBackoffs),
+			"max":        len(p.backoffs),
 			"backoff_ms": backoff.Milliseconds(),
 		})
 
@@ -163,7 +167,7 @@ func (p *WorkerPool) process(ctx context.Context, workerID int, job Job) {
 		errMsg = lastErr.Error()
 	}
 	p.logStderr("dead_letter", job, workerID, errMsg, map[string]any{
-		"attempts": len(retryBackoffs) + 1,
+		"attempts": attempts,
 	})
 }
 

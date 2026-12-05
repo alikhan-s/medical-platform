@@ -1,86 +1,49 @@
-# Doctor Service (gRPC Migration) - Medical Scheduling Platform
+# Doctor Service (`doctor-s`)
 
-## 1. Project Overview and Purpose
-The Medical Scheduling Platform is a two-service distributed system designed to manage doctors and patient appointments. Originally built using HTTP/REST, this project has been migrated to use **gRPC** for all inter-service and client-to-server communication.
+Manages doctor profiles over gRPC backed by PostgreSQL, Redis cache-aside & sliding-window rate limiting, and NATS event publishing.
 
-The purpose of this migration is to enforce strict service contracts using Protocol Buffers, improve communication performance via HTTP/2, and demonstrate the implementation of Clean Architecture alongside modern RPC frameworks in Go.
+## Responsibilities
 
-## 2. Service Responsibilities and Data Ownership
-The system is divided into two bounded contexts:
-* **Doctor Service (This repository):** Owns the `Doctor` domain model. It is responsible for managing doctor profiles (ID, Full Name, Specialization, Email) and ensuring data integrity (e.g., enforcing unique email addresses). It acts purely as a gRPC Server.
-* **Appointment Service:** Owns the `Appointment` domain model. It manages scheduling, status transitions (`new` -> `in_progress` -> `done`), and holds a gRPC Client stub to verify doctor existence by communicating with the Doctor Service.
+- Owns the `Doctor` domain model (`id`, `full_name`, `specialization`, `email`) and applies SQL migrations (`migrations/`) on startup.
+- Enforces input validation (`full_name`, `email` format) and unique email constraints.
+- Wraps the core use case with Redis caching (`doctor:doctor:<id>`, `doctor:list:all`) and publishes `doctors.created` events to NATS.
+- Protects all RPCs with a Redis ZSET sliding-window rate-limiting gRPC interceptor.
 
-## 3. Installation and Stub Regeneration
-To modify the `.proto` contracts and regenerate the Go stubs, you need the Protocol Buffers compiler and Go plugins.
+## gRPC Contract (`proto/doctor.proto`)
 
-**Step 1: Install `protoc`**
-Download the pre-compiled binary for your OS from the [official GitHub releases page](https://github.com/protocolbuffers/protobuf/releases). Extract it and add the `bin` directory to your system's `PATH`.
+| RPC | Request | Response | Description |
+|---|---|---|---|
+| `CreateDoctor` | `CreateDoctorRequest` | `DoctorResponse` | Validates inputs and email uniqueness, persists to PostgreSQL, invalidates list cache, publishes `doctors.created`. |
+| `GetDoctor` | `GetDoctorRequest` | `DoctorResponse` | Cache-aside lookup by ID (`codes.NotFound` if missing). |
+| `ListDoctors` | `ListDoctorsRequest` | `ListDoctorsResponse` | Cache-aside list of all doctors ordered by creation time. |
 
-**Step 2: Install Go gRPC plugins**
-Run the following commands to install the required Go plugins:
-`go install google.golang.org/protobuf/cmd/protoc-gen-go@latest`
-`go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest`
+## Environment Variables
 
-**Step 3: Regenerate Stubs**
-If you modify the `proto/doctor.proto` file, regenerate the `doctor.pb.go` and `doctor_grpc.pb.go` stubs by running this command from the root of the **Doctor Service**:
-`protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative proto/doctor.proto`
+| Variable | Default | Description |
+|---|---|---|
+| `DATABASE_URL` | *(required)* | PostgreSQL connection string (`postgres://...`) |
+| `NATS_URL` | `nats://localhost:4222` | NATS broker URL (degrades to noop publisher if unreachable) |
+| `GRPC_ADDR` | `:8081` | gRPC listen address |
+| `REDIS_ADDR` | `localhost:6379` | Redis address for cache and rate limiter |
+| `CACHE_TTL_SECONDS` | `60` | Cache entry TTL in seconds |
+| `RATE_LIMIT_RPM` | `100` | Sliding-window request limit per IP per minute |
 
-## 4. Local Setup and Startup Instructions
-Both services require a running MongoDB instance (default port: `localhost:27017`).
+## Running Standalone
 
-**Startup Order:**
-1.  **Doctor Service (Port 8081):** Start this first so the Appointment Service can establish a connection immediately.
-2.  **Appointment Service (Port 8082):** Start this second.
+```bash
+# Requires PostgreSQL (plus optional Redis and NATS)
+export DATABASE_URL="postgres://postgres:postgres@localhost:5433/doctors_db?sslmode=disable"
+go run ./cmd/doctor-s
+```
 
-**Step-by-step commands:**
-Open two separate terminal windows.
+Run unit tests (no external services required):
 
-*Terminal 1 (Doctor Service):*
-`cd doctor-service`
-`go mod tidy`
-`go run ./cmd/doctor-s/`
+```bash
+go test -race ./...
+```
 
-*Terminal 2 (Appointment Service):*
-`cd appointment-service`
-`go mod tidy`
-`go run ./cmd/appointment-s/`
+To regenerate gRPC stubs after editing `proto/doctor.proto`:
 
-## 5. Proto Contract Description (Doctor Service)
-The Doctor Service defines the following RPCs in its contract to enforce strict business rules:
-
-| RPC | Request Message | Response Message | Enforced Business Rule |
-| :--- | :--- | :--- | :--- |
-| **`CreateDoctor`** | `CreateDoctorRequest` | `DoctorResponse` | Validates that `full_name` and `email` are provided. Ensures the `email` format is valid and strictly unique in the database. Returns `codes.InvalidArgument` or `codes.AlreadyExists` on violation. |
-| **`GetDoctor`** | `GetDoctorRequest` | `DoctorResponse` | Retrieves a doctor by ID. Returns a `codes.NotFound` gRPC status if the ID does not exist in the database. |
-| **`ListDoctors`** | `ListDoctorsRequest` | `ListDoctorsResponse` | Returns an array of all stored doctors. Returns an empty array (not nil) if no doctors exist. |
-
-## 6. Inter-Service Communication
-The system utilizes a synchronous gRPC communication pattern.
-* **When:** The Appointment Service calls the Doctor Service *before* creating a new appointment.
-* **How:** The Appointment Service initializes a `DoctorServiceClient` (generated by protoc) injected through an interface (`DoctorClient`) into its Use Case layer. It invokes the `GetDoctor` RPC over the network.
-* **Error Propagation:** If the Doctor Service returns an error (e.g., `codes.NotFound`), the Appointment Service's client stub captures this gRPC status, maps it to a domain error (`ErrDoctorNotExists`), and passes it up to its own delivery layer to return a `codes.FailedPrecondition` to the end-user.
-
-## 7. Failure Scenario & Resilience Patterns
-**What happens if the Doctor Service is unavailable?**
-If the Doctor Service crashes or is unreachable, the Appointment Service's `GetDoctor` RPC call will fail with a connection error. The client stub maps this network failure to the domain error `ErrDoctorServiceDown`. The Appointment Service's gRPC handler then intercepts this domain error and correctly returns a **`codes.Unavailable`** gRPC status to the caller, explicitly detailing that the upstream service is unreachable.
-
-**Production Resilience Patterns:**
-In a production environment, simply returning an error isn't enough. We would implement:
-1.  **Timeouts:** Applied via `context.WithTimeout` on the client stub to ensure the Appointment Service doesn't hang indefinitely waiting for a dead Doctor Service.
-2.  **Retries:** Utilizing gRPC interceptors to automatically retry the request for transient network glitches before failing.
-3.  **Circuit Breakers:** Implemented in the client layer to stop sending traffic to the Doctor Service entirely if it fails repeatedly, allowing it time to recover and preventing resource exhaustion on the Appointment Service side.
-
-## 8. Trade-off Discussion: REST vs. gRPC
-Choosing between REST and gRPC involves distinct engineering trade-offs:
-
-1.  **Payload Format & Parsing:**
-    * *REST* relies on JSON, which is human-readable and easy to debug, but text-heavy and slower to serialize/deserialize.
-    * *gRPC* uses Protocol Buffers (binary). It is unreadable without the `.proto` file but is extremely compact and fast to parse, saving significant CPU cycles in high-throughput microservices.
-2.  **Contract Enforcement:**
-    * *REST* contracts (like OpenAPI/Swagger) are often treated as documentation and can easily drift from the actual code implementation.
-    * *gRPC* enforces a strict, single-source-of-truth contract. Code stubs are generated directly from the `.proto` file, guaranteeing type safety and eliminating runtime structural mismatches.
-3.  **Underlying Protocol & Streaming:**
-    * *REST* typically uses HTTP/1.1, suffering from head-of-line blocking and strictly following a unary Request-Response model.
-    * *gRPC* is built on HTTP/2, allowing request multiplexing over a single connection and native support for bi-directional streaming.
-
-**When to choose which?** REST remains the undisputed choice for public-facing APIs or when clients are web browsers, due to universal JSON support. However, **gRPC** is the superior choice for internal, inter-service communication (like our Appointment -> Doctor call) where strict typing, low latency, and high performance are mandatory.
+```bash
+protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative proto/doctor.proto
+```

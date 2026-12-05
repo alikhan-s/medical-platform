@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type DoctorRepository interface {
+	Create(ctx context.Context, doctor *model.Doctor) error
+	GetByID(ctx context.Context, id string) (*model.Doctor, error)
+	GetAll(ctx context.Context) ([]*model.Doctor, error)
+	GetByEmail(ctx context.Context, email string) (*model.Doctor, error)
+}
+
 type postgresDoctorRepo struct {
 	pool *pgxpool.Pool
 }

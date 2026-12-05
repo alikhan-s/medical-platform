@@ -1,0 +1,8 @@
+go 1.24
+
+use (
+	./appointment-s
+	./doctor-s
+	./mock-gateway
+	./notification-service
+)

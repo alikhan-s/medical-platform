@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+type AppointmentRepository interface {
+	Create(ctx context.Context, appt *model.Appointment) error
+	GetByID(ctx context.Context, id string) (*model.Appointment, error)
+	GetAll(ctx context.Context) ([]*model.Appointment, error)
+	UpdateStatus(ctx context.Context, id string, status model.Status) error
+}
+
 type postgresAppointmentRepo struct {
 	pool *pgxpool.Pool
 }
