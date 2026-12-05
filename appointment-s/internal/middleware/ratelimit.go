@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -24,6 +25,8 @@ type RateLimiter struct {
 	client *redis.Client
 	rpm    int64
 	prefix string
+	seq    atomic.Uint64
+	now    func() time.Time
 }
 
 func NewRateLimiter(addr, servicePrefix string) *RateLimiter {
@@ -38,7 +41,12 @@ func NewRateLimiter(addr, servicePrefix string) *RateLimiter {
 		log.Printf("[ratelimit] connected to redis at %s (service=%s, rpm=%d)", addr, servicePrefix, rpm)
 	}
 
-	return &RateLimiter{client: client, rpm: int64(rpm), prefix: servicePrefix}
+	return &RateLimiter{
+		client: client,
+		rpm:    int64(rpm),
+		prefix: servicePrefix,
+		now:    time.Now,
+	}
 }
 
 func rpmFromEnv() int {
@@ -70,7 +78,11 @@ func (rl *RateLimiter) allow(ctx context.Context, ip string) error {
 	}
 
 	key := rl.prefix + ":ratelimit:" + ip
-	now := time.Now()
+	nowFn := rl.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	nowNs := now.UnixNano()
 	windowStart := now.Add(-slidingWindow).UnixNano()
 
@@ -87,7 +99,7 @@ func (rl *RateLimiter) allow(ctx context.Context, ip string) error {
 			"rate limit exceeded: max %d requests per minute", rl.rpm)
 	}
 
-	member := strconv.FormatInt(nowNs, 10)
+	member := strconv.FormatInt(nowNs, 10) + ":" + strconv.FormatUint(rl.seq.Add(1), 10)
 	if err := rl.client.ZAdd(ctx, key, redis.Z{Score: float64(nowNs), Member: member}).Err(); err != nil {
 		log.Printf("[ratelimit] WARN: redis ZADD failed for %s: %v", key, err)
 		return nil
